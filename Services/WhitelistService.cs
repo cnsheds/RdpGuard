@@ -29,7 +29,14 @@ namespace OpenRdpGuard.Services
             _settingsService = settingsService;
             _appSettings = appSettings;
             _comManager = new FirewallComManager(FirewallRuleNames.BlockRule, RuleAllowName, RuleAllowNameUdp);
-            _allowedIps = _comManager.GetRemoteAddressesFromTcpAllowRule();
+            try
+            {
+                _allowedIps = _comManager.GetRemoteAddressesFromTcpAllowRule();
+            }
+            catch
+            {
+                _allowedIps = new List<string>();
+            }
         }
 
         public async Task AllowIpAsync(string ip)

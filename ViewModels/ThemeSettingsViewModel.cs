@@ -8,15 +8,69 @@ namespace OpenRdpGuard.ViewModels
     {
         private readonly IAppSettingsService _settingsService;
         private readonly IThemeService _themeService;
+        private readonly IAutoStartService _autoStartService;
+        private bool _isInitializing;
 
         [ObservableProperty]
         private string _currentThemeText = "浅色";
 
-        public ThemeSettingsViewModel(IAppSettingsService settingsService, IThemeService themeService)
+        [ObservableProperty]
+        private bool _isAutoStartEnabled;
+
+        [ObservableProperty]
+        private string _autoStartStatusText = "未开启";
+
+        public ThemeSettingsViewModel(
+            IAppSettingsService settingsService,
+            IThemeService themeService,
+            IAutoStartService autoStartService)
         {
             _settingsService = settingsService;
             _themeService = themeService;
+            _autoStartService = autoStartService;
+
             UpdateText();
+            LoadAutoStartState();
+        }
+
+        private void LoadAutoStartState()
+        {
+            _isInitializing = true;
+            try
+            {
+                IsAutoStartEnabled = _autoStartService.IsAutoStartEnabled();
+                AutoStartStatusText = _autoStartService.GetAutoStartStatusText();
+            }
+            finally
+            {
+                _isInitializing = false;
+            }
+        }
+
+        partial void OnIsAutoStartEnabledChanged(bool value)
+        {
+            if (_isInitializing)
+            {
+                return;
+            }
+
+            var result = _autoStartService.SetAutoStartEnabled(value);
+            if (!result.Success)
+            {
+                _isInitializing = true;
+                try
+                {
+                    IsAutoStartEnabled = _autoStartService.IsAutoStartEnabled();
+                }
+                finally
+                {
+                    _isInitializing = false;
+                }
+                AutoStartStatusText = result.Message;
+                return;
+            }
+
+            AutoStartStatusText = _autoStartService.GetAutoStartStatusText();
         }
 
         private void UpdateText()

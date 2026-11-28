@@ -27,6 +27,7 @@ namespace OpenRdpGuard
             .ConfigureServices((context, services) =>
             {
                 services.AddSingleton<IAppSettingsService, AppSettingsService>();
+                services.AddSingleton<IAutoStartService, AutoStartService>();
                 services.AddSingleton<IThemeService, ThemeService>();
                 services.AddSingleton<ILogService, LogService>();
                 services.AddSingleton<IFirewallService, FirewallService>();
@@ -98,13 +99,41 @@ namespace OpenRdpGuard
 
             ApplyTheme();
 
+            var isAutoStart = Array.Exists(e.Args, arg =>
+                string.Equals(arg, AutoStartService.AutoStartArgument, StringComparison.OrdinalIgnoreCase));
+
             _mainWindow = _host.Services.GetRequiredService<MainWindow>();
+            _mainWindow.EnsureNormalWindowBounds(forceDefaultSize: true, centerOnScreen: true);
             _mainWindow.Show();
+            _mainWindow.EnsureNormalWindowBounds(forceDefaultSize: true, centerOnScreen: true);
             InitializeTray(_mainWindow);
             StartPipeListener();
             _ = _host.Services.GetRequiredService<BlacklistViewModel>();
 
+            if (isAutoStart)
+            {
+                _ = ReapplyAutoStartWindowBoundsAsync(_mainWindow);
+            }
+
             base.OnStartup(e);
+        }
+
+        private async Task ReapplyAutoStartWindowBoundsAsync(MainWindow window)
+        {
+            try
+            {
+                await Task.Delay(1500);
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (window.IsVisible)
+                    {
+                        window.EnsureNormalWindowBounds(forceDefaultSize: true, centerOnScreen: true);
+                    }
+                });
+            }
+            catch
+            {
+            }
         }
 
         private void ApplyTheme()
@@ -189,6 +218,7 @@ namespace OpenRdpGuard
             {
                 _mainWindow.WindowState = WindowState.Normal;
             }
+            _mainWindow.EnsureNormalWindowBounds();
             _mainWindow.Activate();
             _mainWindow.Topmost = true;
             _mainWindow.Topmost = false;

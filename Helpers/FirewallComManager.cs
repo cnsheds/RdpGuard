@@ -1,6 +1,10 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 
 namespace OpenRdpGuard.Helpers
 {
@@ -10,6 +14,8 @@ namespace OpenRdpGuard.Helpers
         private readonly string? _tcpAllowRuleName;
         private readonly string? _udpAllowRuleName;
         private static readonly string[] RemoteDesktopGroupKeywords = { "Remote Desktop", "远程桌面" };
+
+        private const int HResultFileNotFound = unchecked((int)0x80070002);
 
         public const int ProtocolAny = 256;
         public const int ProtocolTcp = 6;
@@ -41,7 +47,7 @@ namespace OpenRdpGuard.Helpers
             var rule = FindRule();
             if (rule != null)
             {
-                var name = rule.Name as string;
+                var name = rule.Name;
                 if (!string.IsNullOrWhiteSpace(name))
                 {
                     GetPolicy().Rules.Remove(name);
@@ -76,7 +82,7 @@ namespace OpenRdpGuard.Helpers
                 return new List<string>();
             }
 
-            var raw = rule.RemoteAddresses as string ?? string.Empty;
+            var raw = rule.RemoteAddresses ?? string.Empty;
             return SplitRemoteAddresses(raw);
         }
 
@@ -126,7 +132,7 @@ namespace OpenRdpGuard.Helpers
                 return new List<string>();
             }
 
-            var raw = rule.RemoteAddresses as string ?? string.Empty;
+            var raw = rule.RemoteAddresses ?? string.Empty;
             return SplitRemoteAddresses(raw);
         }
 
@@ -166,35 +172,39 @@ namespace OpenRdpGuard.Helpers
                 return false;
             }
 
-            return (bool)(tcp.Enabled ?? false) && (bool)(udp.Enabled ?? false);
+            return tcp.Enabled && udp.Enabled;
         }
 
-        private dynamic? FindRule()
+        private INetFwRule? FindRule()
         {
-            foreach (var rule in EnumerateRules())
-            {
-                var name = rule.Name as string;
-                if (!string.IsNullOrWhiteSpace(name) && string.Equals(name, _ruleName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return rule;
-                }
-            }
-
-            return null;
+            return FindRule(_ruleName);
         }
 
-        private dynamic? FindRule(string ruleName)
+        private INetFwRule? FindRule(string ruleName)
         {
-            foreach (var rule in EnumerateRules())
+            if (string.IsNullOrWhiteSpace(ruleName))
             {
-                var name = rule.Name as string;
-                if (!string.IsNullOrWhiteSpace(name) && string.Equals(name, ruleName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return rule;
-                }
+                return null;
             }
 
-            return null;
+            var rules = GetPolicy().Rules;
+            if (rules == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return rules.Item(ruleName);
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (COMException ex) when (ex.HResult == HResultFileNotFound)
+            {
+                return null;
+            }
         }
 
         private void DeleteRuleIfExists(string ruleName)
@@ -202,7 +212,7 @@ namespace OpenRdpGuard.Helpers
             var rule = FindRule(ruleName);
             if (rule != null)
             {
-                var name = rule.Name as string;
+                var name = rule.Name;
                 if (!string.IsNullOrWhiteSpace(name))
                 {
                     GetPolicy().Rules.Remove(name);
@@ -219,37 +229,37 @@ namespace OpenRdpGuard.Helpers
             }
         }
 
-        private static bool IsRemoteDesktopRule(dynamic rule)
+        private static bool IsRemoteDesktopRule(INetFwRule rule)
         {
-            var serviceName = rule.ServiceName as string ?? string.Empty;
+            var serviceName = rule.ServiceName ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(serviceName) &&
                 string.Equals(serviceName, "TermService", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
-            var grouping = rule.Grouping as string ?? string.Empty;
+            var grouping = rule.Grouping ?? string.Empty;
             return RemoteDesktopGroupKeywords.Any(k => grouping.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
-        private static dynamic GetPolicy()
+        private static INetFwPolicy2 GetPolicy()
         {
             var type = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
             if (type == null)
             {
                 throw new InvalidOperationException("Firewall COM component not available.");
             }
-            return Activator.CreateInstance(type)!;
+            return (INetFwPolicy2)Activator.CreateInstance(type)!;
         }
 
-        private static dynamic CreateRule()
+        private static INetFwRule CreateRule()
         {
             var type = Type.GetTypeFromProgID("HNetCfg.FWRule");
             if (type == null)
             {
                 throw new InvalidOperationException("Firewall COM rule component not available.");
             }
-            return Activator.CreateInstance(type)!;
+            return (INetFwRule)Activator.CreateInstance(type)!;
         }
 
         private static string NormalizeRemoteAddresses(string remoteAddresses)
@@ -281,7 +291,7 @@ namespace OpenRdpGuard.Helpers
                 .ToList();
         }
 
-        private static IEnumerable<dynamic> EnumerateRules()
+        private static IEnumerable<INetFwRule> EnumerateRules()
         {
             var policy = GetPolicy();
             var rules = policy?.Rules;
@@ -290,10 +300,123 @@ namespace OpenRdpGuard.Helpers
                 yield break;
             }
 
-            foreach (var rule in rules)
+            object? rawEnum = rules.GetNewEnum();
+            if (rawEnum == null)
             {
-                yield return rule;
+                yield break;
             }
+
+            if (rawEnum is IEnumVARIANT enumVariant)
+            {
+                var fetchedPtr = Marshal.AllocCoTaskMem(sizeof(int));
+                try
+                {
+                    var items = new object?[1];
+                    while (true)
+                    {
+                        Marshal.WriteInt32(fetchedPtr, 0);
+                        var hr = enumVariant.Next(1, items, fetchedPtr);
+                        var fetched = Marshal.ReadInt32(fetchedPtr);
+                        if (hr < 0 || fetched == 0)
+                        {
+                            break;
+                        }
+
+                        if (items[0] is INetFwRule rule)
+                        {
+                            yield return rule;
+                        }
+
+                        items[0] = null;
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(fetchedPtr);
+                }
+
+                yield break;
+            }
+
+            if (rawEnum is IEnumerator enumerator)
+            {
+                while (enumerator.MoveNext())
+                {
+                    if (enumerator.Current is INetFwRule rule)
+                    {
+                        yield return rule;
+                    }
+                }
+            }
+        }
+
+        [ComImport]
+        [Guid("98325047-C671-4174-8D81-DEFCD3F03186")]
+        [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        private interface INetFwPolicy2
+        {
+            int CurrentProfileTypes { get; }
+
+            [return: MarshalAs(UnmanagedType.VariantBool)]
+            bool get_FirewallEnabled(int profileType);
+            void set_FirewallEnabled(int profileType, [MarshalAs(UnmanagedType.VariantBool)] bool enabled);
+
+            object? get_ExcludedInterfaces(int profileType);
+            void set_ExcludedInterfaces(int profileType, object? interfaces);
+
+            [return: MarshalAs(UnmanagedType.VariantBool)]
+            bool get_BlockAllInboundTraffic(int profileType);
+            void set_BlockAllInboundTraffic(int profileType, [MarshalAs(UnmanagedType.VariantBool)] bool block);
+
+            [return: MarshalAs(UnmanagedType.VariantBool)]
+            bool get_NotificationsDisabled(int profileType);
+            void set_NotificationsDisabled(int profileType, [MarshalAs(UnmanagedType.VariantBool)] bool disabled);
+
+            [return: MarshalAs(UnmanagedType.VariantBool)]
+            bool get_UnicastResponsesToMulticastBroadcastDisabled(int profileType);
+            void set_UnicastResponsesToMulticastBroadcastDisabled(int profileType, [MarshalAs(UnmanagedType.VariantBool)] bool disabled);
+
+            INetFwRules Rules { get; }
+        }
+
+        [ComImport]
+        [Guid("9C4C6277-5027-441E-AFAE-CA1F542DA009")]
+        [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        private interface INetFwRules
+        {
+            int Count { get; }
+            void Add(INetFwRule rule);
+            void Remove([MarshalAs(UnmanagedType.BStr)] string name);
+            INetFwRule Item([MarshalAs(UnmanagedType.BStr)] string name);
+
+            [DispId(-4)]
+            [return: MarshalAs(UnmanagedType.IUnknown)]
+            object GetNewEnum();
+        }
+
+        [ComImport]
+        [Guid("AF230D27-BABA-4E42-ACED-F524F22CFCE2")]
+        [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        private interface INetFwRule
+        {
+            string? Name { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? Description { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? ApplicationName { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? ServiceName { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            int Protocol { get; set; }
+            string? LocalPorts { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? RemotePorts { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? LocalAddresses { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? RemoteAddresses { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            string? IcmpTypesAndCodes { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            int Direction { get; set; }
+            object? Interfaces { get; set; }
+            string? InterfaceTypes { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            bool Enabled { [return: MarshalAs(UnmanagedType.VariantBool)] get; [param: MarshalAs(UnmanagedType.VariantBool)] set; }
+            string? Grouping { [return: MarshalAs(UnmanagedType.BStr)] get; [param: MarshalAs(UnmanagedType.BStr)] set; }
+            int Profiles { get; set; }
+            bool EdgeTraversal { [return: MarshalAs(UnmanagedType.VariantBool)] get; [param: MarshalAs(UnmanagedType.VariantBool)] set; }
+            int Action { get; set; }
         }
     }
 }

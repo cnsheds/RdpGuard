@@ -12,7 +12,7 @@ namespace OpenRdpGuard.ViewModels
         private string _applicationTitle = "RdpGuard - 远程桌面安全防护";
 
         [ObservableProperty]
-        private string _appVersion = "1.26.2.13";
+        private string _appVersion = "1.26.11.28";
 
         [ObservableProperty]
         private ObservableCollection<NavigationItem> _functionItems;
@@ -42,7 +42,7 @@ namespace OpenRdpGuard.ViewModels
                 new NavigationItem { Title = "用户管理", IconGlyph = "\uE77B", PageType = typeof(UsersPage) },
                 new NavigationItem { Title = "共享管理", IconGlyph = "\uE8A7", PageType = typeof(ShareManagePage) },
                 new NavigationItem { Title = "恢复默认", IconGlyph = "\uE777", PageType = typeof(RestoreDefaultsPage) },
-                new NavigationItem { Title = "主题设置", IconGlyph = "\uE790", PageType = typeof(ThemeSettingsPage) }
+                new NavigationItem { Title = "设置", IconGlyph = "\uE713", PageType = typeof(ThemeSettingsPage) }
             };
         }
 

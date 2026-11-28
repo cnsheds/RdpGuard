@@ -23,6 +23,23 @@
                     </StackPanel>
                 </StackPanel>
             </Border>
+
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel>
+                    <TextBlock Text="启动设置" Style="{StaticResource PageTitleTextStyle}" Margin="0,0,0,8" />
+                    <CheckBox Content="随系统自动启动"
+                              IsChecked="{Binding IsAutoStartEnabled}"
+                              Foreground="{DynamicResource PrimaryTextBrush}"
+                              Margin="0,0,0,8" />
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="当前状态: " Foreground="{DynamicResource SecondaryTextBrush}" />
+                        <TextBlock Text="{Binding AutoStartStatusText}" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryTextBrush}" />
+                    </StackPanel>
+                    <TextBlock Text="开启后将在用户登录 Windows 时自动运行 RdpGuard（管理员权限下优先通过计划任务免 UAC 启动）。"
+                               Style="{StaticResource MutedTextStyle}"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
         </StackPanel>
     </ScrollViewer>
 </Page>
