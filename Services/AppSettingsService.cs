@@ -17,7 +17,6 @@ namespace OpenRdpGuard.Services
         public bool WhitelistEnabled { get; set; } = false;
         public int BlacklistScanHours { get; set; } = 24;
         public bool BlacklistMonitoringEnabled { get; set; } = false;
-        public int BlacklistMonitorIntervalMinutes { get; set; } = 10;
         public bool BlacklistSmartSubnetBlockingEnabled { get; set; } = true;
     }
 
@@ -31,8 +30,6 @@ namespace OpenRdpGuard.Services
         void SetBlacklistScanHours(int hours);
         bool GetBlacklistMonitoringEnabled();
         void SetBlacklistMonitoringEnabled(bool enabled);
-        int GetBlacklistMonitorIntervalMinutes();
-        void SetBlacklistMonitorIntervalMinutes(int minutes);
         bool GetBlacklistSmartSubnetBlockingEnabled();
         void SetBlacklistSmartSubnetBlockingEnabled(bool enabled);
     }
@@ -89,17 +86,6 @@ namespace OpenRdpGuard.Services
         public void SetBlacklistMonitoringEnabled(bool enabled)
         {
             _settings.BlacklistMonitoringEnabled = enabled;
-            Save();
-        }
-
-        public int GetBlacklistMonitorIntervalMinutes()
-        {
-            return _settings.BlacklistMonitorIntervalMinutes;
-        }
-
-        public void SetBlacklistMonitorIntervalMinutes(int minutes)
-        {
-            _settings.BlacklistMonitorIntervalMinutes = minutes;
             Save();
         }
 

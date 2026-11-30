@@ -12,7 +12,7 @@ namespace OpenRdpGuard.ViewModels
         private string _applicationTitle = "RdpGuard - 远程桌面安全防护";
 
         [ObservableProperty]
-        private string _appVersion = "1.26.11.28";
+        private string _appVersion = "1.26.11.30";
 
         [ObservableProperty]
         private ObservableCollection<NavigationItem> _functionItems;

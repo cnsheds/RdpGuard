@@ -97,10 +97,9 @@ namespace OpenRdpGuard.ViewModels
             WhitelistStatusText = _whitelistService.IsWhitelistEnabled() ? "仅白名单" : "Any";
 
             var monitoringEnabled = _appSettingsService.GetBlacklistMonitoringEnabled();
-            var monitorMinutes = _appSettingsService.GetBlacklistMonitorIntervalMinutes();
             var scanHours = _appSettingsService.GetBlacklistScanHours();
             BlacklistMonitoringText = monitoringEnabled
-                ? $"黑名单监控：开启，每 {monitorMinutes} 分钟扫描（范围 {scanHours} 小时）"
+                ? $"黑名单监控：开启，实时日志触发（统计窗口 {scanHours} 小时）"
                 : "黑名单监控：关闭";
             BlacklistMonitoringBrush = monitoringEnabled ? Brushes.Green : Brushes.Gray;
 

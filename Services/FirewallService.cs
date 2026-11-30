@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenRdpGuard.Helpers;
 
@@ -11,6 +12,7 @@ namespace OpenRdpGuard.Services
     public interface IFirewallService
     {
         Task<bool> BlockIpAsync(string ip);
+        Task<List<string>> BlockIpsAsync(IEnumerable<string> ips);
         Task<bool> UnblockIpAsync(string ip);
         Task<List<string>> GetBlockedIpsAsync();
         bool IsLocalIp(string ip);
@@ -20,7 +22,9 @@ namespace OpenRdpGuard.Services
     public class FirewallService : IFirewallService
     {
         private const string RuleName = FirewallRuleNames.BlockRule;
+        private readonly SemaphoreSlim _syncLock = new(1, 1);
         private List<string> _blockedIps = new();
+        private bool _isLoaded;
         private readonly FirewallComManager _comManager = new FirewallComManager(RuleName);
 
         public FirewallService()
@@ -51,24 +55,53 @@ namespace OpenRdpGuard.Services
 
         public async Task<bool> BlockIpAsync(string ip)
         {
-            if (string.IsNullOrWhiteSpace(ip))
+            var added = await BlockIpsAsync(new[] { ip });
+            return added.Count > 0;
+        }
+
+        public async Task<List<string>> BlockIpsAsync(IEnumerable<string> ips)
+        {
+            var candidates = ips
+                .Where(ip => !string.IsNullOrWhiteSpace(ip))
+                .Select(ip => ip.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(ip => !IsLocalIp(ip))
+                .ToList();
+
+            if (candidates.Count == 0)
             {
-                return false;
+                return new List<string>();
             }
 
-            if (IsLocalIp(ip))
+            await _syncLock.WaitAsync();
+            try
             {
-                return false;
-            }
+                return await Task.Run(() =>
+                {
+                    EnsureLoadedLocked();
 
-            if (!_blockedIps.Contains(ip))
+                    var added = new List<string>();
+                    foreach (var ip in candidates)
+                    {
+                        if (!_blockedIps.Contains(ip, StringComparer.OrdinalIgnoreCase))
+                        {
+                            _blockedIps.Add(ip);
+                            added.Add(ip);
+                        }
+                    }
+
+                    if (added.Count > 0)
+                    {
+                        SyncFirewallRuleLocked();
+                    }
+
+                    return added;
+                });
+            }
+            finally
             {
-                _blockedIps.Add(ip);
-                await SyncFirewallRule();
-                return true;
+                _syncLock.Release();
             }
-
-            return false;
         }
 
         public async Task<bool> UnblockIpAsync(string ip)
@@ -78,14 +111,30 @@ namespace OpenRdpGuard.Services
                 return false;
             }
 
-            if (_blockedIps.Contains(ip))
+            var target = ip.Trim();
+            await _syncLock.WaitAsync();
+            try
             {
-                _blockedIps.Remove(ip);
-                await SyncFirewallRule();
-                return true;
-            }
+                return await Task.Run(() =>
+                {
+                    EnsureLoadedLocked();
 
-            return false;
+                    var removedCount = _blockedIps.RemoveAll(existing =>
+                        string.Equals(existing, target, StringComparison.OrdinalIgnoreCase));
+
+                    if (removedCount > 0)
+                    {
+                        SyncFirewallRuleLocked();
+                        return true;
+                    }
+
+                    return false;
+                });
+            }
+            finally
+            {
+                _syncLock.Release();
+            }
         }
 
         public bool IsManaged()
@@ -100,36 +149,60 @@ namespace OpenRdpGuard.Services
             }
         }
 
-        private async Task SyncFirewallRule()
+        private void EnsureLoadedLocked()
         {
-            await Task.Run(() =>
+            if (_isLoaded)
             {
-                if (_blockedIps.Count == 0)
-                {
-                    _comManager.DeleteRuleIfExists();
-                    return;
-                }
+                return;
+            }
 
-                var ipList = string.Join(",", _blockedIps);
+            try
+            {
+                _blockedIps = _comManager.GetRemoteAddresses();
+            }
+            catch
+            {
+                _blockedIps = new List<string>();
+            }
 
-                _comManager.UpsertBlockRule(ipList);
-            });
+            _isLoaded = true;
         }
 
-        public Task<List<string>> GetBlockedIpsAsync()
+        private void SyncFirewallRuleLocked()
         {
-            return Task.Run(() =>
+            if (_blockedIps.Count == 0)
             {
-                try
+                _comManager.DeleteRuleIfExists();
+                return;
+            }
+
+            var ipList = string.Join(",", _blockedIps);
+            _comManager.UpsertBlockRule(ipList);
+        }
+
+        public async Task<List<string>> GetBlockedIpsAsync()
+        {
+            await _syncLock.WaitAsync();
+            try
+            {
+                return await Task.Run(() =>
                 {
-                    _blockedIps = _comManager.GetRemoteAddresses();
-                    return _blockedIps.ToList();
-                }
-                catch
-                {
-                    return new List<string>();
-                }
-            });
+                    try
+                    {
+                        _blockedIps = _comManager.GetRemoteAddresses();
+                        _isLoaded = true;
+                        return _blockedIps.ToList();
+                    }
+                    catch
+                    {
+                        return new List<string>();
+                    }
+                });
+            }
+            finally
+            {
+                _syncLock.Release();
+            }
         }
     }
 }

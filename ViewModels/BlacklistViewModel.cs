@@ -1,5 +1,6 @@
 ﻿using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OpenRdpGuard.Models;
 using OpenRdpGuard.Services;
 using OpenRdpGuard.Views.Dialogs;
 using System;
@@ -8,20 +9,27 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Threading;
 
 namespace OpenRdpGuard.ViewModels
 {
-    public partial class BlacklistViewModel : ObservableObject
+    public partial class BlacklistViewModel : ObservableObject, IDisposable
     {
         private readonly IFirewallService _firewallService;
         private readonly ILogService _logService;
         private readonly IConnectionService _connectionService;
         private readonly IAppSettingsService _appSettingsService;
-        private readonly DispatcherTimer _monitorTimer;
-        private bool _isScanRunning;
+
+        private readonly object _windowLock = new();
+        private readonly List<LoginAttempt> _windowAttempts = new();
+        private readonly HashSet<long> _seenRecordIds = new();
+        private readonly SemaphoreSlim _scanLock = new(1, 1);
+
+        private bool _isInitializing;
+        private bool _suppressMonitoringChange;
+        private string? _watcherErrorMessage;
 
         [ObservableProperty]
         private ObservableCollection<string> _blockedIps = new();
@@ -45,33 +53,43 @@ namespace OpenRdpGuard.ViewModels
         private bool _isMonitoring;
 
         [ObservableProperty]
-        private int _monitorIntervalMinutes = 10;
-
-        [ObservableProperty]
         private string _monitoringSummary = string.Empty;
 
         [ObservableProperty]
         private bool _smartSubnetBlockingEnabled = true;
 
-        public BlacklistViewModel(IFirewallService firewallService, ILogService logService, IConnectionService connectionService, IAppSettingsService appSettingsService)
+        public BlacklistViewModel(
+            IFirewallService firewallService,
+            ILogService logService,
+            IConnectionService connectionService,
+            IAppSettingsService appSettingsService)
         {
             _firewallService = firewallService;
             _logService = logService;
             _connectionService = connectionService;
             _appSettingsService = appSettingsService;
-            _monitorTimer = new DispatcherTimer();
-            _monitorTimer.Tick += OnMonitorTimerTick;
+
+            _logService.LoginAttemptReceived += OnLoginAttemptReceived;
+            _logService.WatcherError += OnWatcherError;
+
+            _isInitializing = true;
             LoadSettings();
+            _isInitializing = false;
+
             UpdateMonitoringSummary();
             _ = RefreshList();
+
+            if (IsMonitoring)
+            {
+                _ = StartMonitoringAsync(showErrorDialog: false);
+            }
         }
 
         [RelayCommand]
         private async Task RefreshList()
         {
             var ips = await _firewallService.GetBlockedIpsAsync();
-            BlockedIps = new ObservableCollection<string>(ips);
-            BlockedCount = BlockedIps.Count;
+            await UpdateBlockedListOnUiThreadAsync(ips);
         }
 
         [RelayCommand]
@@ -79,19 +97,19 @@ namespace OpenRdpGuard.ViewModels
         {
             if (string.IsNullOrWhiteSpace(IpToAdd)) return;
 
-            if (_firewallService.IsLocalIp(IpToAdd))
+            var targetIp = IpToAdd.Trim();
+            if (_firewallService.IsLocalIp(targetIp))
             {
-                var dialog = new ConfirmDialog("提示", "为了防止误封，本机 IP 不允许加入黑名单。", showCancel: false);
-                dialog.Owner = Application.Current?.MainWindow;
-                dialog.ShowDialog();
+                ShowNoticeDialog("为了防止误封，本机 IP 不允许加入黑名单。");
                 return;
             }
 
-            var added = await _firewallService.BlockIpAsync(IpToAdd.Trim());
+            var added = await _firewallService.BlockIpAsync(targetIp);
             if (added)
             {
-                await _connectionService.KillConnectionsByRemoteIpAsync(new[] { IpToAdd.Trim() });
+                await _connectionService.KillConnectionsByRemoteIpAsync(new[] { targetIp });
             }
+
             IpToAdd = string.Empty;
             await RefreshList();
         }
@@ -107,27 +125,267 @@ namespace OpenRdpGuard.ViewModels
         [RelayCommand]
         private async Task ScanAndBlock()
         {
-            if (_isScanRunning) return;
-            _isScanRunning = true;
-            var attempts = await _logService.GetLoginAttemptsAsync(TimeSpan.FromHours(SelectedScanHours));
-            if (!string.IsNullOrWhiteSpace(_logService.LastError))
+            await ScanAndBlockInternalAsync(showErrorDialog: true, mergeWithWindow: IsMonitoring);
+        }
+
+        [RelayCommand]
+        private async Task CheckBlacklistConnections()
+        {
+            var ips = await _firewallService.GetBlockedIpsAsync();
+            await _connectionService.KillConnectionsByRemoteIpAsync(ips);
+        }
+
+        private async Task StartMonitoringAsync(bool showErrorDialog)
+        {
+            _watcherErrorMessage = null;
+
+            if (!_logService.StartWatching(out var error))
             {
-                _isScanRunning = false;
-                var dialog = new ConfirmDialog("提示", "未以管理员运行，将无法读取 Security 日志中的失败登录记录。", showCancel: false);
-                dialog.Owner = Application.Current?.MainWindow;
-                dialog.ShowDialog();
+                _watcherErrorMessage = "未以管理员运行，无法开启实时日志监控";
+                if (showErrorDialog)
+                {
+                    ShowNoticeDialog("未以管理员运行，无法开启实时日志监控。");
+                    _suppressMonitoringChange = true;
+                    IsMonitoring = false;
+                    _suppressMonitoringChange = false;
+                    _appSettingsService.SetBlacklistMonitoringEnabled(false);
+                }
+
+                UpdateMonitoringSummary();
                 return;
             }
+
+            UpdateMonitoringSummary();
+            await ScanAndBlockInternalAsync(showErrorDialog, mergeWithWindow: true);
+        }
+
+        private void StopMonitoring()
+        {
+            _logService.StopWatching();
+            _watcherErrorMessage = null;
+
+            lock (_windowLock)
+            {
+                _windowAttempts.Clear();
+                _seenRecordIds.Clear();
+            }
+        }
+
+        private async Task ScanAndBlockInternalAsync(bool showErrorDialog, bool mergeWithWindow)
+        {
+            if (!await _scanLock.WaitAsync(0))
+            {
+                return;
+            }
+
+            try
+            {
+                var windowHours = SelectedScanHours;
+                var attempts = await _logService.GetLoginAttemptsAsync(TimeSpan.FromHours(windowHours));
+                if (!string.IsNullOrWhiteSpace(_logService.LastError))
+                {
+                    if (showErrorDialog)
+                    {
+                        ShowNoticeDialog("未以管理员运行，将无法读取 Security 日志中的失败登录记录。");
+                    }
+                    return;
+                }
+
+                List<LoginAttempt> evaluationSource;
+                if (mergeWithWindow)
+                {
+                    lock (_windowLock)
+                    {
+                        var cutoff = DateTime.Now - TimeSpan.FromHours(windowHours);
+                        foreach (var attempt in attempts)
+                        {
+                            if (attempt.Timestamp < cutoff)
+                            {
+                                continue;
+                            }
+
+                            if (attempt.RecordId.HasValue && !_seenRecordIds.Add(attempt.RecordId.Value))
+                            {
+                                continue;
+                            }
+
+                            _windowAttempts.Add(attempt);
+                        }
+
+                        PruneWindowLocked(DateTime.Now, windowHours);
+                        evaluationSource = _windowAttempts.ToList();
+                    }
+                }
+                else
+                {
+                    evaluationSource = attempts;
+                }
+
+                var (targetsToBlock, ipsToKill) = EvaluateAllOffenders(evaluationSource);
+                if (targetsToBlock.Count > 0)
+                {
+                    await _firewallService.BlockIpsAsync(targetsToBlock);
+                }
+
+                if (ipsToKill.Count > 0)
+                {
+                    await _connectionService.KillConnectionsByRemoteIpAsync(ipsToKill);
+                }
+
+                await RefreshList();
+            }
+            finally
+            {
+                _scanLock.Release();
+            }
+        }
+
+        private void OnLoginAttemptReceived(LoginAttempt attempt)
+        {
+            if (!IsMonitoring)
+            {
+                return;
+            }
+
+            var targetsToBlock = new List<string>();
+            var ipsToKill = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            lock (_windowLock)
+            {
+                if (!IsMonitoring)
+                {
+                    return;
+                }
+
+                if (attempt.RecordId.HasValue && !_seenRecordIds.Add(attempt.RecordId.Value))
+                {
+                    return;
+                }
+
+                _windowAttempts.Add(attempt);
+                PruneWindowLocked(DateTime.Now, SelectedScanHours);
+
+                if (attempt.IsSuccess)
+                {
+                    return;
+                }
+
+                var ip = attempt.IpAddress;
+                var ipFailedCount = 0;
+                var ipSuccessCount = 0;
+
+                foreach (var item in _windowAttempts)
+                {
+                    if (!string.Equals(item.IpAddress, ip, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (item.IsSuccess)
+                    {
+                        ipSuccessCount++;
+                    }
+                    else
+                    {
+                        ipFailedCount++;
+                    }
+                }
+
+                if (ipFailedCount > 3 && ipSuccessCount <= 1 && !_firewallService.IsLocalIp(ip))
+                {
+                    targetsToBlock.Add(ip);
+                    ipsToKill.Add(ip);
+                }
+
+                if (SmartSubnetBlockingEnabled)
+                {
+                    var prefix16 = TryGetIpv4Prefix16(ip);
+                    var prefix24 = TryGetIpv4Prefix24(ip);
+                    if (!string.IsNullOrWhiteSpace(prefix16) && !string.IsNullOrWhiteSpace(prefix24))
+                    {
+                        var hasPrefix16Success = _windowAttempts.Any(a =>
+                            a.IsSuccess &&
+                            string.Equals(TryGetIpv4Prefix16(a.IpAddress), prefix16, StringComparison.Ordinal));
+
+                        if (!hasPrefix16Success)
+                        {
+                            var prefix24FailedIps = _windowAttempts
+                                .Where(a => !a.IsSuccess &&
+                                            string.Equals(TryGetIpv4Prefix24(a.IpAddress), prefix24, StringComparison.Ordinal))
+                                .Select(a => a.IpAddress)
+                                .Distinct(StringComparer.Ordinal)
+                                .ToList();
+
+                            if (prefix24FailedIps.Count > 3)
+                            {
+                                targetsToBlock.Add($"{prefix24}.0/24");
+                                foreach (var failedIp in prefix24FailedIps)
+                                {
+                                    ipsToKill.Add(failedIp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (targetsToBlock.Count > 0)
+            {
+                _ = BlockRealtimeTargetsAsync(targetsToBlock, ipsToKill.ToList());
+            }
+        }
+
+        private async Task BlockRealtimeTargetsAsync(List<string> targetsToBlock, List<string> ipsToKill)
+        {
+            try
+            {
+                var newlyBlocked = await _firewallService.BlockIpsAsync(targetsToBlock);
+                if (newlyBlocked.Count == 0)
+                {
+                    return;
+                }
+
+                if (ipsToKill.Count > 0)
+                {
+                    await _connectionService.KillConnectionsByRemoteIpAsync(ipsToKill);
+                }
+
+                await RefreshList();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error blocking realtime target: {ex.Message}");
+            }
+        }
+
+        private void OnWatcherError(string error)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null)
+            {
+                return;
+            }
+
+            _ = dispatcher.InvokeAsync(() =>
+            {
+                _watcherErrorMessage = $"实时日志监听异常：{error}";
+                UpdateMonitoringSummary();
+            });
+        }
+
+        private (List<string> TargetsToBlock, List<string> IpsToKill) EvaluateAllOffenders(List<LoginAttempt> attempts)
+        {
             var successCounts = attempts.Where(a => a.IsSuccess)
-                .GroupBy(a => a.IpAddress)
-                .ToDictionary(g => g.Key, g => g.Count());
+                .GroupBy(a => a.IpAddress, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
 
             var failedAttempts = attempts.Where(a => !a.IsSuccess).ToList();
             var offenders = failedAttempts
-                .GroupBy(a => a.IpAddress)
+                .GroupBy(a => a.IpAddress, StringComparer.OrdinalIgnoreCase)
                 .Where(g => g.Count() > 3)
                 .Where(g => !successCounts.TryGetValue(g.Key, out var successCount) || successCount <= 1)
                 .Select(g => g.Key)
+                .Where(ip => !_firewallService.IsLocalIp(ip))
                 .ToList();
 
             var rangeOffenders = new List<(string Cidr, List<string> Ips)>();
@@ -160,24 +418,74 @@ namespace OpenRdpGuard.ViewModels
                     .ToList();
             }
 
-            foreach (var ip in offenders)
-            {
-                if (_firewallService.IsLocalIp(ip)) continue;
-                await _firewallService.BlockIpAsync(ip);
-                await _connectionService.KillConnectionsByRemoteIpAsync(new[] { ip });
-            }
+            var targetsToBlock = new List<string>(offenders);
+            var ipsToKill = new HashSet<string>(offenders, StringComparer.OrdinalIgnoreCase);
 
             foreach (var range in rangeOffenders)
             {
-                await _firewallService.BlockIpAsync(range.Cidr);
-                if (range.Ips.Count > 0)
+                targetsToBlock.Add(range.Cidr);
+                foreach (var ip in range.Ips)
                 {
-                    await _connectionService.KillConnectionsByRemoteIpAsync(range.Ips);
+                    ipsToKill.Add(ip);
                 }
             }
 
-            await RefreshList();
-            _isScanRunning = false;
+            return (targetsToBlock, ipsToKill.ToList());
+        }
+
+        private void PruneWindowLocked(DateTime now, int windowHours)
+        {
+            var cutoff = now - TimeSpan.FromHours(Math.Max(1, windowHours));
+            _windowAttempts.RemoveAll(attempt =>
+            {
+                if (attempt.Timestamp < cutoff)
+                {
+                    if (attempt.RecordId.HasValue)
+                    {
+                        _seenRecordIds.Remove(attempt.RecordId.Value);
+                    }
+                    return true;
+                }
+
+                return false;
+            });
+        }
+
+        private async Task UpdateBlockedListOnUiThreadAsync(List<string> ips)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess())
+            {
+                BlockedIps = new ObservableCollection<string>(ips);
+                BlockedCount = BlockedIps.Count;
+                return;
+            }
+
+            await dispatcher.InvokeAsync(() =>
+            {
+                BlockedIps = new ObservableCollection<string>(ips);
+                BlockedCount = BlockedIps.Count;
+            });
+        }
+
+        private static void ShowNoticeDialog(string message)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            void Show()
+            {
+                var dialog = new ConfirmDialog("提示", message, showCancel: false);
+                dialog.Owner = Application.Current?.MainWindow;
+                dialog.ShowDialog();
+            }
+
+            if (dispatcher == null || dispatcher.CheckAccess())
+            {
+                Show();
+            }
+            else
+            {
+                dispatcher.Invoke(Show);
+            }
         }
 
         private static string? TryGetIpv4Prefix16(string ip)
@@ -212,13 +520,6 @@ namespace OpenRdpGuard.ViewModels
             return bytes.Length == 4;
         }
 
-        [RelayCommand]
-        private async Task CheckBlacklistConnections()
-        {
-            var ips = await _firewallService.GetBlockedIpsAsync();
-            await _connectionService.KillConnectionsByRemoteIpAsync(ips);
-        }
-
         private void LoadSettings()
         {
             var savedHours = _appSettingsService.GetBlacklistScanHours();
@@ -227,74 +528,73 @@ namespace OpenRdpGuard.ViewModels
                 SelectedScanHours = savedHours;
             }
 
-            MonitorIntervalMinutes = Math.Max(1, _appSettingsService.GetBlacklistMonitorIntervalMinutes());
-            UpdateMonitorInterval();
-
             IsMonitoring = _appSettingsService.GetBlacklistMonitoringEnabled();
-            if (IsMonitoring)
-            {
-                _monitorTimer.Start();
-            }
-
             SmartSubnetBlockingEnabled = _appSettingsService.GetBlacklistSmartSubnetBlockingEnabled();
         }
 
         partial void OnIsMonitoringChanged(bool value)
         {
-            _appSettingsService.SetBlacklistMonitoringEnabled(value);
-            if (value)
+            if (_isInitializing || _suppressMonitoringChange)
             {
-                UpdateMonitorInterval();
-                _monitorTimer.Start();
-                _ = ScanAndBlock();
-            }
-            else
-            {
-                _monitorTimer.Stop();
-            }
-            UpdateMonitoringSummary();
-        }
-
-        partial void OnMonitorIntervalMinutesChanged(int value)
-        {
-            if (value < 1)
-            {
-                MonitorIntervalMinutes = 1;
                 return;
             }
 
-            _appSettingsService.SetBlacklistMonitorIntervalMinutes(value);
-            UpdateMonitorInterval();
-            UpdateMonitoringSummary();
+            _appSettingsService.SetBlacklistMonitoringEnabled(value);
+            if (value)
+            {
+                _ = StartMonitoringAsync(showErrorDialog: true);
+            }
+            else
+            {
+                StopMonitoring();
+                UpdateMonitoringSummary();
+            }
         }
 
         partial void OnSelectedScanHoursChanged(int value)
         {
+            if (_isInitializing)
+            {
+                return;
+            }
+
             _appSettingsService.SetBlacklistScanHours(value);
             UpdateMonitoringSummary();
+
+            if (IsMonitoring)
+            {
+                _ = ScanAndBlockInternalAsync(showErrorDialog: false, mergeWithWindow: true);
+            }
         }
 
         partial void OnSmartSubnetBlockingEnabledChanged(bool value)
         {
+            if (_isInitializing)
+            {
+                return;
+            }
+
             _appSettingsService.SetBlacklistSmartSubnetBlockingEnabled(value);
         }
 
         private void UpdateMonitoringSummary()
         {
-            var status = IsMonitoring ? "监控开启" : "监控关闭";
-            MonitoringSummary = $"已保存：范围 {SelectedScanHours} 小时，{status}，每 {MonitorIntervalMinutes} 分钟扫描一次";
+            if (!string.IsNullOrWhiteSpace(_watcherErrorMessage))
+            {
+                MonitoringSummary = _watcherErrorMessage;
+                return;
+            }
+
+            var status = IsMonitoring ? "实时日志监控已开启" : "实时日志监控已关闭";
+            MonitoringSummary = $"已保存：统计窗口 {SelectedScanHours} 小时，{status}";
         }
 
-        private void UpdateMonitorInterval()
+        public void Dispose()
         {
-            var minutes = Math.Max(1, MonitorIntervalMinutes);
-            _monitorTimer.Interval = TimeSpan.FromMinutes(minutes);
-        }
-
-        private async void OnMonitorTimerTick(object? sender, EventArgs e)
-        {
-            if (_isScanRunning) return;
-            await ScanAndBlock();
+            _logService.LoginAttemptReceived -= OnLoginAttemptReceived;
+            _logService.WatcherError -= OnWatcherError;
+            StopMonitoring();
+            _scanLock.Dispose();
         }
     }
 }

@@ -9,5 +9,6 @@ namespace OpenRdpGuard.Models
         public string Username { get; set; } = string.Empty;
         public bool IsSuccess { get; set; }
         public int EventId { get; set; }
+        public long? RecordId { get; set; }
     }
 }

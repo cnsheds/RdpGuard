@@ -1,6 +1,9 @@
 name: Release Win-x64
 
 on:
+  push:
+    tags:
+      - '*'
   release:
     types: [created]
 
@@ -37,3 +40,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: RdpGuard-win-x64.zip
+          generate_release_notes: true
